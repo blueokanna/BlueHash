@@ -1,227 +1,154 @@
-# BlueHash Algorithm Documentation - [中文文档](https://github.com/blueokanna/BlueHash/blob/main/README-zh.md)
+# BlueHash v2
 
-## Overview
+[中文说明](README-zh.md)
 
-The **BlueHash** algorithm is a custom cryptographic hash function designed to generate secure hash values with varying bit lengths (128, 256, and 512 bits). It utilizes multiple rounds of transformations, including state updates, permutation functions, and constant generation, all of which contribute to the uniqueness and security of the final hash output.
+BlueHash v2 is an experimental, SIMD-oriented hash-function research candidate. It replaces the v1 design rather than preserving its digest values.
 
-This documentation provides an explanation of the algorithm's core components, including the state size, round counts, constant generation, and state update transformations. Mathematical formulas are provided to describe each step in the process.
+> **Do not use BlueHash to protect production data.** The construction is new, unaudited, and has no public cryptanalytic track record. Use SHA-256, SHA-3, or BLAKE3 for real systems. The repository now makes measurable research claims only; avalanche tests and benchmarks are not security proofs.
 
-## Use Example
+## Why established hashes are trusted
+
+SHA-3 and BLAKE3 are recommended because their structures, specifications, test vectors, security margins, implementations, and cryptanalysis are public. SHA-3 was selected through a multi-year public competition. BLAKE3 descends from publicly analyzed BLAKE/BLAKE2 and has a precise tree construction and heavily tested implementations. Their reputation does not come from looking random or having many operations.
+
+BlueHash v1 did not meet that standard:
+
+- `update(a); update(b)` differed from `update(a || b)`.
+- `finalize()` changed the live state, so a second call returned another digest.
+- the function named `generate_lwe_noise` was not an LWE problem or reduction; it could not justify a post-quantum claim;
+- an input-derived PRNG, floating-point rejection sampling, an AES lookup table, per-round allocation, and Rayon made the construction slow without adding a defensible security argument;
+- table lookup contradicted the constant-time claim;
+- the old “attack tests” sampled far below the birthday bound and therefore proved essentially nothing.
+
+v2 removes those claims and mechanisms.
+
+## BlueHash-ZK co-synthesis
+
+The optional `zk` feature adds a separate field-native research track. It does not take one fixed permutation and translate it into every circuit. Instead, it exhaustively searches an explicit finite design space over state/rate/capacity, power S-box exponent and placement, full/partial rounds, dense or hybrid linear layers, sponge/fixed compression, and Merkle arity. The objective is an end-to-end Merkle workload containing multiplication, linear-combination, custom-gate, lookup, copy, FFT, FRI-trace, and GPU-memory costs.
+
+Every fresh synthesis output carries a `SecurityCertificate` that distinguishes algebraically proven claims, ideal-model conditional claims, and unresolved cryptanalysis. Before bounded analysis, candidates report interpolation/Gröbner, semi-free-start collision, and independent-review obligations as unresolved, so `production_ready()` returns `false` by construction.
+
+```console
+cargo run --release --example zk_synthesize --features zk -- plonk
+cargo run --release --example zk_synthesize --features zk -- r1cs
+cargo run --release --example zk_synthesize --features zk -- stark
+cargo run --release --example zk_analyze --features zk -- target/bluehash-zk-analysis
+```
+
+The analysis command emits a canonical attack certificate plus equivalent LP/MILP and OPB/PB-SAT activity models. An exact dynamic program proves the minimum active-S-box count inside that finite branch-number model and stores a replayable witness. It also records formal-degree, Bézout, interpolation-basis, and bounded reduced-round projected-collision results. These artifacts change the differential and finite-search obligations to `Bounded`; they do not prove full differential-hull, Gröbner, collision, or preimage security. The formulas, DP optimality proof, and precise search domain are in [docs/ZK_CO_DESIGN.md](docs/ZK_CO_DESIGN.md#6-reproducible-attack-certificates).
+
+The default BN254 search evaluates 5,760 combinations. On the included profiles, the best weighted candidates differ (`t=4` for PLONK/GPU, `t=8` for R1CS/CPU, and `t=5` for STARK/GPU), while all retain three unresolved obligations. BN254 and BLS12-381 forward/inverse permutation tests and an arkworks generalized-R1CS witness/native equivalence test are included. See [docs/ZK_CO_DESIGN.md](docs/ZK_CO_DESIGN.md) for the proofs, exact cost equations, and scope limits.
+
+## Structure
+
+| Parameter | v2 value |
+|---|---:|
+| State | 1024 bits: four rails of eight `u32` words |
+| Sponge rate | 512 bits / 64 bytes |
+| Capacity | 512 bits |
+| Permutation | 24-round orthogonal Feistel braid |
+| Mixing | addition, XOR, fixed rotations, public constants |
+| Padding | `10*1` plus an explicit 128-bit byte length |
+| Outputs | 128, 256, or 512 bits, each domain-separated |
+
+Let `A`, `B`, `C`, and `D` be the four 256-bit rails and let `F_r` be the lane-wise ARX map for round `r`. One round is:
+
+```text
+B <- B xor F_r,0(A)
+D <- D xor F_r,1(C)
+A <- A xor F_r,2(pi_D(D))
+C <- C xor F_r,3(pi_B(B))
+(A, B, C, D) <- independent lane permutations
+```
+
+This is a structural proposal called an **orthogonal Feistel braid**: the first half-step updates the odd rails from the even rails, while the second crosses the updated odd rails back into the even rails. It is a permutation because the lane permutations can be undone, then the second pair of XOR updates can be undone, then the first pair. That proves invertibility only, not cryptographic strength or worldwide novelty.
+
+The ARX map for one word is:
+
+```text
+u = x + rotl(x, 7) mod 2^32
+v = u xor rotl(x, 19)
+F(x, c) = (v + c) xor rotl(v + c, 11)
+```
+
+Constants are generated at compile time from the public ASCII seed `BLUEHASH` through SplitMix64. They only break symmetry; SplitMix64 is not a security assumption. A symbolic word-dependency test shows that every output word depends on every input word after eight rounds. This is a diffusion sanity check, not a differential or linear bound.
+
+The full mathematical description and reverse-round argument are in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Conditional security target
+
+Under the ideal-permutation heuristic, a 512-bit-capacity sponge has a generic bound of at most `2^256` work. The output length imposes lower bounds:
+
+| Output | Generic collision target | Generic preimage target |
+|---|---:|---:|
+| 128 bit | `2^64` | `2^128` |
+| 256 bit | `2^128` | `2^256` |
+| 512 bit | `2^256` | `2^256` (capacity-capped) |
+
+These are design targets conditional on an ideal permutation, not achieved-security claims. In particular, the 128-bit output is unsuitable where adversarial collisions matter. BlueHash no longer claims “quantum resistance”; generic quantum search and future structural attacks must be analyzed separately.
+
+## SIMD backends
+
+All backends produce identical bytes and avoid message-dependent lookup tables or branches in the permutation.
+
+| Backend | Selection | Notes |
+|---|---|---|
+| Scalar | all targets | reference path |
+| SSE2 | x86-64 runtime | 4 x `u32` lanes |
+| SSE4.1 | x86-64 runtime | dedicated target, same ARX instruction subset |
+| AVX | x86-64 runtime | uses SSE2 integer arithmetic because AVX1 has no 256-bit integer add |
+| AVX2 | x86-64 runtime | 8 x `u32` lanes |
+| AVX-512F | x86-64 runtime | evaluates two rails in one 16-lane kernel |
+| WASM SIMD128 | compile time | enabled with `target-feature=+simd128` |
+
+Runtime detection never executes an unsupported x86 instruction. A forced backend returns `BackendUnavailable` when absent. The current cross-rail permutations remain a performance bottleneck, so wider SIMD is not automatically faster.
+
+## Usage
 
 ```rust
-use std::fmt::Write;
-use BlueHash::{BlueHashCore, Digest, DigestSize};
+use BlueHash::{Backend, BlueHashCore, Digest, DigestSize};
 
-fn main() {
-   // Test Data
-   let test_data = b"Hello, world! This is a test message for BlueHash!";
+let mut hasher = BlueHashCore::new(DigestSize::Bit256);
+hasher.update(b"Hello, ");
+hasher.update(b"world!");
+let digest = hasher.finalize();
 
-   // Initialize the BlueHash128 hasher
-   let mut hasher128 = BlueHashCore::new(DigestSize::Bit128);
-   hasher128.update(test_data);
-   let result128 = hasher128.finalize();
-   println!("BlueHash128 Result: {}", to_hex_string(&result128));
-
-   // Initialize the BlueHash256 hasher
-   let mut hasher256 = BlueHashCore::new(DigestSize::Bit256);
-   hasher256.update(test_data);
-   let result256 = hasher256.finalize();
-   println!("BlueHash256 Result: {}", to_hex_string(&result256));
-
-   // Initialize the BlueHash512 hasher
-   let mut hasher512 = BlueHashCore::new(DigestSize::Bit512);
-   hasher512.update(test_data);
-   let result512 = hasher512.finalize();
-   println!("BlueHash512 Result: {}", to_hex_string(&result512));
+// Reproducible backend-specific execution:
+if Backend::Avx2.is_available() {
+    let mut avx2 = BlueHashCore::with_backend(DigestSize::Bit256, Backend::Avx2)?;
+    avx2.update(b"message");
+    assert_eq!(avx2.finalize(), BlueHashCore::hash(DigestSize::Bit256, b"message"));
 }
-
-/// Convert byte array to hex string
-fn to_hex_string(bytes: &[u8]) -> String {
-   let mut hex = String::new();
-   for byte in bytes {
-      write!(&mut hex, "{:02x}", byte).unwrap();
-   }
-   hex
-}
-```
-### You will get output for example code
-```
-BlueHash128 Result: 882864a37a8994e12161d27dfa340df0
-BlueHash256 Result: 94cf55cae663dce02e08c3a5660e55ef2e08c3a5660e55ef2e08c3a5660e55ef
-BlueHash512 Result: aa9501014ff3013643de6edbcf9d7a4543de6edbcf9d7a4543de6edbcf9d7a4543de6edbcf9d7a4543de6edbcf9d7a4543de6edbcf9d7a4543de6edbcf9d7a45
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Key Components
+`finalize()` is repeatable and non-destructive. Streaming is invariant under chunk boundaries. Output sizes are domain-separated, so a 128-bit digest is not the prefix of the 256-bit digest.
 
-### 1. State Size and Digest Length
+Published vectors can be regenerated with:
 
-The **BlueHash** algorithm uses a fixed state size and different digest lengths based on the desired output size.
+```console
+cargo run --release --example vectors
+```
 
-- **State Size**: 25 64-bit words, i.e., \( STATE\_SIZE = 25 \).
-- **Digest Length**: Based on the digest size, which can be 128, 256, or 512 bits.
+For example, BlueHash-v2-256(`"abc"`) is:
 
-The number of rounds and the output length for each digest size are as follows:
+```text
+ff06e9df89c4d31cf5f088e055d172ff3fc7eb1e62556ba9a70b59e36ef92cd3
+```
 
-$$
-R(d) = 
-\begin{cases} 
-56, & \text{if } d = 128 \text{ bits} \\
-64, & \text{if } d = 256 \text{ bits} \\
-80, & \text{if } d = 512 \text{ bits}
-\end{cases}
-$$
+## Verification and experiments
 
-$$
-L(d) = 
-\begin{cases} 
-16, & \text{if } d = 128 \text{ bits} \\
-32, & \text{if } d = 256 \text{ bits} \\
-64, & \text{if } d = 512 \text{ bits}
-\end{cases}
-$$
+```console
+cargo test --all-targets --features analysis
+cargo run --release --example analysis --features analysis -- 10000 3
+cargo bench --bench bluebench
+```
 
+The analysis command performs deterministic one-bit strict-avalanche experiments for 4/8/12/16/24 rounds and ablates lane permutation, cross-braiding, and modular-addition nonlinearity. The benchmark compares BlueHash-v2-256 with SHA-256, SHA3-256, BLAKE3-256, and Tiger2-192 at 0 B, 32 B, 1 KiB, and 1 MiB, then measures every available backend at 4 KiB.
 
-### 2. Constants Generation
+The committed experiment code is more important than a screenshot. Methodology, the July 17, 2026 local sample, and interpretation are in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
 
-The `generate_constants` function generates a unique constant for each round of the hash transformation. The constant is based on several factors, including the round number, input data, and predefined constants.
+## Current result, not a marketing claim
 
-The constant is generated using the following formula:
+On the recorded Windows/x86-64 machine, a quick 1 MiB run measured BlueHash-v2-256 at about **63.6 MiB/s**, versus SHA3-256 at **158.6 MiB/s** and BLAKE3 at **4.32 GiB/s**. Therefore v2 currently does **not** meet the requested performance-leadership goal. Precomputed round constants improved the initial v2 implementation from roughly 26.6 MiB/s, but the sequential sponge and scalar lane shuffles still dominate.
 
-$$
-\text{constant} = \left( p \ll (r \mod 64) \right) \times \left( r + \text{round factor} \right) \ll 32 + \left( r + \text{round factor} \right) \gg 16 + \text{extra prime} \ll (r \mod 32) + \text{noise} \ll 8 + \text{hash length}
-$$
-
-
-
-Where:
-- \( p \) is a fixed prime constant.
-- \( r \) is the round number.
-- `round_factor` is a function of the round number.
-- `extra_prime` is a large constant prime.
-- `noise` is generated from the input data and round number.
-- `hash_length` is the length of the final digest.
-
-This ensures that each round has a unique constant, enhancing the security and randomness of the hash process.
-
-### 3. State Update and Permutation
-
-The `update` and `permute` functions implement the core transformation logic of the algorithm. Each round involves updating the state using the current round constants and applying various bitwise operations to achieve diffusion and confusion.
-
-The update formula for the state `state[i]` at round `r` is as follows:
-
-$$
-\text{state}[i] = \left( \text{state}[i] \ll 29 \right) + \text{constant} + \text{local\ vars}[2] \oplus \left( \text{local\ vars}[0] \land \text{local\ vars}[1] \right) \oplus \left( \text{local\ vars}[3] \gg 17 \right) \oplus \left( \text{constant} \ll 23 \right)
-$$
-
-Where:
-- `state[i]` is the `i^{th}` element of the state array.
-- `local vars` are variables derived from neighboring state values.
-- `<<` and `>>` represent bitwise left and right shifts, respectively.
-- `⊕` represents the bitwise XOR operation.
-- `&` represents the bitwise AND operation.
-
-
-This transformation ensures that each round of the hash function introduces non-linear mixing, which helps in achieving both diffusion (small input changes lead to large output changes) and confusion (output is not easily related to the input).
-
-### 4. Finalizing the Hash
-
-The final hash is produced by extracting bits from the internal state after all rounds of transformations are complete. The final digest is generated by taking chunks of 64 bits from the state and converting them to bytes.
-
-The formula for generating the final digest is:
-
-$$
-\text{digest}[j] = \text{state}\left[\frac{j}{8} \mod \text{STATE\ SIZE}\right]
-$$
-
-
-Where:
-- `digest[j]` is the `j^{th}` byte of the final hash.
-- `state[j / 8 mod STATE_SIZE]` represents the value taken from the state array.
-
-
-The resulting bytes are concatenated to form the final hash value, which is the output of the `finalize` function.
-
-### 5. Correctness and Security
-
-The security of the **BlueHash** algorithm is based on the following principles:
-
-- **Uniqueness**: Each round uses a unique constant that depends on the round number, input data, and a series of primes. This ensures that no two rounds produce the same transformation.
-- **Collision Resistance**: The non-linear transformations and mixing of state variables at each round make it computationally difficult to find two distinct inputs that produce the same hash output.
-- **Diffusion and Confusion**: The bitwise operations (XOR, AND, shifts) used in the state update function ensure that small changes in the input lead to significantly different hash values, which is the essence of a good cryptographic hash function.
-
-By adhering to these principles, **BlueHash** is designed to be a robust cryptographic hash function, resistant to attacks such as collision finding and pre-image attacks.
-
-# Compare to SHA-3 (NIST)
-| **1500 Sample** | **SHA3 256** | **SHA3 512** | **BlueHash 128** | **BlueHash 256** | **BlueHash 512** |
-|------------------|--------------|--------------|------------------|------------------|------------------|
-| R^2              | 0.7966978	   | 0.7135882    | 0.4950626        | 0.7290226        | 0.6919036        |
-| Mean             | 334.45 ns	   | 336.50 ns	   | 838.63 µs        | 1.0267 ms	       | 1.3917 ms	       |
-| std. Dev         | 19.989 ns	   | 14.845 ns	   | 23.557 µs        | 20.248 µs	       | 31.998 µs	       |
-| Median           | 333.74 ns	   | 334.67 ns	   | 834.35 µs        | 1.0234 ms	       | 1.3859 ms	       |
-| MAD              | 3.5463 ns	   | 2.8191 ns	   | 10.953 µs        | 12.335 µs	       | 17.597 µs	       |
-
-## BenchMark for BlueHash and SHA3
-
-### **BlueHash-128 (1500 Samples)**
-![BlueHash-128](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/BlueHash-128.png)
-
-### **BlueHash-256 (1500 Samples)**
-![BlueHash-256](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/BlueHash-256.png)
-
-### **BlueHash-512 (1500 Samples)**
-![BlueHash-512](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/BlueHash-512.png)
-
-### **BlueHash Differential Attack (1500 Samples and 10 Million Trial Attack)**
-![Attack](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/BlueHash_bench.png)
-
-
-### **SHA3-256 (1500 Samples)**
-![SHA3-256](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/SHA3-256.png)
-
-### **SHA3-512 (1500 Samples)**
-![SHA3-512](https://raw.githubusercontent.com/blueokanna/BlueHash/refs/heads/main/compare_result/SHA3-512.png)
-
-## What is **BlueHash** Algorithm Pros and Cons?
-
-### The **BlueHash** algorithm has the following advantages over **SHA3-256**:
-
-1. **Resistance to Quantum Attacks**: 
-   Provides greater resistance to quantum attacks through the mechanism of LWE noise and constant generation.
-
-2. **Higher Randomness and Complexity**: 
-   Utilizes dynamic generation of constants, increasing the unpredictability of the hash algorithm. This adds complexity and makes the algorithm more resistant to differential attacks.
-
-3. **Stronger State Update and Replacement**: 
-   Offers improved resistance to both conventional and quantum attacks through more diverse bit operations and hybrid operations.
-
-4. **Enhanced Noise Generation Mechanism**: 
-   The addition of LWE noise not only increases security but also enhances defense, particularly against quantum computing.
-
-5. **Flexibility**: 
-   Enables flexible adjustment of rounds and other parameters according to different hash lengths, optimizing performance while ensuring security.
-
-<br>
-
-### Potential Limitations of BlueHash
-
-1. **Higher Performance Overhead**: 
-   Multiple rounds of complex operations and noise generation increase the computational overhead and may impact efficiency in big data processing.
-
-2. **Higher Memory Consumption**: 
-   More local variables and state storage requirements may lead to performance bottlenecks in low-memory environments.
-
-3. **Lack of Standardization and Auditing**: 
-   Compared to SHA3-256, BlueHash lacks extensive security auditing and community validation, which may affect its trustworthiness in certain applications.
-
-
-----
-> The **BlueHash** algorithm is a custom cryptographic hash function that leverages multiple rounds of complex transformations to generate secure hashes of varying lengths. It utilizes a fixed state size, round-based transformations, and constant generation to ensure the uniqueness and security of the final output. 
-
-----
-
-## Donations
-| ![Tether](https://raw.githubusercontent.com/ErikThiart/cryptocurrency-icons/master/16/tether.png "Tether (USDT)") **USDT** : Arbitrum One Network: **0x4051d34Af2025A33aFD5EacCA7A90046f7a64Bed** | ![USD Coin](https://raw.githubusercontent.com/ErikThiart/cryptocurrency-icons/master/16/usd-coin.png "USD Coin (USDC)") **USDC**: Arbitrum One Network: **0x4051d34Af2025A33aFD5EacCA7A90046f7a64Bed** | ![Dash Coin](https://raw.githubusercontent.com/ErikThiart/cryptocurrency-icons/master/16/dash.png "Dash Coin (Dash)") **Dash**: Dash Network: **XuJwtHWdsYzfLawymR3B3nDdS2W8dHnxyR** |
-|------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|
-
-| ![0x4051d34Af2025A33aFD5EacCA7A90046f7a64Bed](https://github.com/user-attachments/assets/608c5e0d-edfc-4dee-be6f-63d40b53a65f) | ![0x4051d34Af2025A33aFD5EacCA7A90046f7a64Bed (1)](https://github.com/user-attachments/assets/87205826-1f76-4724-9734-3ecbfbfb729f) | ![XuJwtHWdsYzfLawymR3B3nDdS2W8dHnxyR](https://github.com/user-attachments/assets/71915604-cc14-426f-a8b9-9b7f023da084) |
-|------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|
+Before any security recommendation, the project still needs independent differential, rotational, linear, algebraic-degree, fixed-point, and reduced-round cryptanalysis; stable specification review; fuzzing across streaming boundaries; cross-platform WASM execution tests; and external review. A benchmark win would not remove those requirements.

@@ -1,57 +1,51 @@
-//! BlueHash: A cryptographic hash function with quantum-resistant features.
-// <Author: BlueOkanna>
-// <Email: blueokanna@gmail.com>
-//! This library implements the BlueHash algorithm, designed to resist quantum attacks
-//! while maintaining high security. It includes state manipulation, constant generation,
-//! and noise-based perturbations inspired by lattice-based cryptography.
+#![allow(non_snake_case)] // Preserve the published v1 crate import name.
+
+//! BlueHash v2 is an **experimental** SIMD-oriented hash-function candidate.
 //!
-//! Full details and source code: https://github.com/blueokanna/BlueHash.
-//!
-//! # BlueHash Usage Example (BlueHash128)
+//! It uses a 1024-bit orthogonal Feistel-braid permutation inside a
+//! domain-separated sponge. The construction has not received enough public
+//! cryptanalysis for production cryptographic use. Prefer SHA-256, SHA-3, or
+//! BLAKE3 when security, interoperability, or long-term compatibility matters.
 //!
 //! ```rust
-//! use BlueHash::DigestSize;
-//! use std::fmt::Write;
-//! use BlueHash::Digest;
-//! use BlueHash::BlueHashCore;
+//! use BlueHash::{BlueHashCore, Digest, DigestSize};
 //!
-//! fn main() {
-//! let test_data = b"Hello, world! This is a test message for BlueHash";
-//!     let mut hasher128 = BlueHashCore::new(DigestSize::Bit128);
-//!     hasher128.update(test_data);
-//!     let result128 = hasher128.finalize();
-//!     println!("BlueHash128 Result: {}", to_hex_string(&result128));
-//! }
-//!
-//! // Helper function to convert bytes to a hexadecimal string
-//! fn to_hex_string(bytes: &[u8]) -> String {
-//!     let mut hex = String::new();
-//!     for byte in bytes {
-//!         write!(&mut hex, "{:02x}", byte).unwrap();
-//!     }
-//!     hex
-//! }
+//! let mut hasher = BlueHashCore::new(DigestSize::Bit256);
+//! hasher.update(b"Hello, ");
+//! hasher.update(b"world!");
+//! let digest = hasher.finalize();
+//! assert_eq!(digest.len(), 32);
 //! ```
-//!
-//! You may also refer to the BlueHash readme for more information.
-//!
-//! BlueHash: A cryptographic hash function with quantum-resistant features.
-//!
-//! This library implements the BlueHash algorithm, designed to resist quantum attacks
-//! while maintaining high security. It includes state manipulation, constant generation,
-//! and noise-based perturbations inspired by lattice-based cryptography.
 
+mod backend;
 mod constants;
-mod noise;
+mod permutation;
 mod utils;
 
-use crate::constants::{generate_constants, SBOX};
-use crate::noise::generate_lwe_noise;
-use rayon::prelude::*;
-use std::fmt;
-use std::fmt::Write;
+#[cfg(feature = "analysis")]
+pub mod analysis;
 
-/// 摘要大小及相关参数定义
+#[cfg(feature = "zk")]
+pub mod zk;
+
+pub use backend::Backend;
+
+use constants::initial_word;
+use permutation::{permute, State, DEFAULT_ROUNDS};
+use std::fmt;
+use utils::{read_u32_le, write_u32_le};
+
+const RATE: usize = 64;
+const STATE_WORDS: usize = 32;
+const DOMAIN_IV: u32 = 0x3248_4c42; // `BLH2` in little-endian byte order.
+const DOMAIN_ABSORB: u32 = 0x4153_4252;
+const DOMAIN_FINAL: u32 = 0x4649_4e4c;
+
+/// Requested output size.
+///
+/// `Bit128` provides at most 64-bit generic collision resistance and should be
+/// used only for non-adversarial fingerprints. The wider variants do not imply
+/// that this unaudited construction has achieved their ideal security bounds.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum DigestSize {
     Bit128,
@@ -60,188 +54,169 @@ pub enum DigestSize {
 }
 
 impl DigestSize {
-    pub fn round_count(&self) -> usize {
-        // 为增强抗量子安全性，置换轮次加倍
+    pub const fn round_count(self) -> usize {
+        DEFAULT_ROUNDS
+    }
+
+    pub const fn digest_length(self) -> usize {
         match self {
-            DigestSize::Bit128 => 56 * 2,
-            DigestSize::Bit256 => 64 * 2,
-            DigestSize::Bit512 => 80 * 2,
+            Self::Bit128 => 16,
+            Self::Bit256 => 32,
+            Self::Bit512 => 64,
         }
     }
-    pub fn digest_length(&self) -> usize {
-        match self {
-            DigestSize::Bit128 => 16,
-            DigestSize::Bit256 => 32,
-            DigestSize::Bit512 => 64,
-        }
+
+    pub const fn state_size(self) -> usize {
+        STATE_WORDS
     }
-    pub fn state_size(&self) -> usize {
+
+    const fn domain(self) -> u32 {
         match self {
-            DigestSize::Bit128 => 25,
-            DigestSize::Bit256 => 32,
-            DigestSize::Bit512 => 40,
+            Self::Bit128 => 0x0000_0080,
+            Self::Bit256 => 0x0000_0100,
+            Self::Bit512 => 0x0000_0200,
         }
     }
 }
 
-/// 置换函数，增加 S‑盒查表非线性转换
-pub fn permute_core(
-    state: &[u64],
-    input_data: &[u8],
-    round: usize,
-    state_size: usize,
-    digest_size: DigestSize,
-) -> Vec<u64> {
-    let constant = generate_constants(round, input_data, digest_size.digest_length());
-    (0..state_size)
-        .into_par_iter()
-        .map(|i| {
-            let a = state[i];
-            let b = state[(i + 1) % state_size];
-            let c = state[(i + 2) % state_size];
-            let d = state[(i + 3) % state_size];
-            let mut mixed = a
-                .wrapping_add(constant)
-                .wrapping_add(b)
-                .rotate_left(29)
-                .wrapping_add(c & d.rotate_right(17))
-                .rotate_left(23);
-            // 对混合结果每个字节执行 S‑盒查表替换（实现恒定时间操作）
-            let mut bytes = mixed.to_be_bytes();
-            for byte in &mut bytes {
-                // 采用数组索引替换，不分支实现
-                *byte = SBOX[*byte as usize];
-            }
-            mixed = u64::from_be_bytes(bytes);
-            mixed
-        })
-        .collect()
+/// Error returned when a forced SIMD backend is unavailable.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct BackendUnavailable(pub Backend);
+
+impl fmt::Display for BackendUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the requested {} backend is unavailable", self.0)
+    }
 }
 
-/// BlueHash 核心结构，采用固定 IV 初始化，并累积输入数据
-#[derive(Debug, Clone)]
+impl std::error::Error for BackendUnavailable {}
+
+/// Incremental BlueHash v2 state.
+#[derive(Clone)]
 pub struct BlueHashCore {
-    state: Vec<u64>,
-    round_count: usize,
+    state: State,
+    buffer: [u8; RATE],
+    buffer_len: usize,
+    total_len: u128,
     digest_size: DigestSize,
-    total_len: u128,       // 累计输入字节数
-    input_buffer: Vec<u8>, // 保存输入数据（仅用于后续填充计算）
+    backend: Backend,
+}
+
+impl fmt::Debug for BlueHashCore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlueHashCore")
+            .field("digest_size", &self.digest_size)
+            .field("backend", &self.backend)
+            .field("buffer_len", &self.buffer_len)
+            .field("total_len", &self.total_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BlueHashCore {
-    /// 固定 IV：根据摘要大小返回预设定的初始状态
-    fn fixed_iv(digest_size: DigestSize) -> Vec<u64> {
-        match digest_size {
-            DigestSize::Bit128 => vec![
-                0x0123456789ABCDEF,
-                0x23456789ABCDEF01,
-                0x456789ABCDEF0123,
-                0x6789ABCDEF012345,
-                0x89ABCDEF01234567,
-                0xABCDEF0123456789,
-                0xCDEF0123456789AB,
-                0xEF0123456789ABCD,
-                0x13579BDF02468ACE,
-                0x2468ACE13579BDF0,
-                0x3579BDF02468ACE1,
-                0x468ACE13579BDF02,
-                0x579BDF02468ACE13,
-                0x68ACE13579BDF24,
-                0x79BDF02468ACE35,
-                0x8ACE13579BDF468,
-                0x9BDF02468ACE579,
-                0xACE13579BDF68AC,
-                0xBDF02468ACE79BD,
-                0xCE13579BDF8ACE0,
-                0xDF02468ACE9BDF1,
-                0xE13579BDFACE135,
-                0xF02468ACEBDF024,
-                0x0123456789ABCDEF,
-                0x89ABCDEF01234567,
-            ],
-            DigestSize::Bit256 => {
-                let mut iv = Self::fixed_iv(DigestSize::Bit128);
-                iv.extend_from_slice(&[
-                    0x23456789ABCDEF01,
-                    0x456789ABCDEF0123,
-                    0x6789ABCDEF012345,
-                    0x89ABCDEF01234567,
-                    0xABCDEF0123456789,
-                    0xCDEF0123456789AB,
-                    0xEF0123456789ABCD,
-                ]);
-                iv.resize(32, 0x0123456789ABCDEF);
-                iv
-            }
-            DigestSize::Bit512 => {
-                let mut iv = Self::fixed_iv(DigestSize::Bit128);
-                iv.extend_from_slice(&[
-                    0x23456789ABCDEF01,
-                    0x456789ABCDEF0123,
-                    0x6789ABCDEF012345,
-                    0x89ABCDEF01234567,
-                    0xABCDEF0123456789,
-                    0xCDEF0123456789AB,
-                    0xEF0123456789ABCD,
-                    0x13579BDF02468ACE,
-                    0x2468ACE13579BDF0,
-                    0x3579BDF02468ACE1,
-                    0x468ACE13579BDF02,
-                    0x579BDF02468ACE13,
-                    0x68ACE13579BDF24,
-                    0x79BDF02468ACE35,
-                ]);
-                iv.resize(40, 0x0123456789ABCDEF);
-                iv
-            }
-        }
-    }
-
-    /// 构造新的 BlueHash 实例，使用固定 IV 初始化状态和输入缓冲区
+    /// Creates a hasher using runtime feature detection.
     pub fn new(digest_size: DigestSize) -> Self {
-        let state = Self::fixed_iv(digest_size);
-        Self {
+        Self::with_backend(digest_size, Backend::detect())
+            .expect("the automatically detected backend must be available")
+    }
+
+    /// Creates a hasher pinned to a specific backend.
+    ///
+    /// This is mainly useful for reproducibility and benchmarking. All
+    /// backends are required to produce identical bytes.
+    pub fn with_backend(
+        digest_size: DigestSize,
+        backend: Backend,
+    ) -> Result<Self, BackendUnavailable> {
+        if !backend.is_available() {
+            return Err(BackendUnavailable(backend));
+        }
+
+        let mut state: State =
+            core::array::from_fn(|rail| core::array::from_fn(|lane| initial_word(rail * 8 + lane)));
+        state[3][5] ^= DOMAIN_IV;
+        state[3][6] ^= digest_size.domain();
+        state[3][7] ^= (RATE as u32) << 16 | DEFAULT_ROUNDS as u32;
+        permute(&mut state, backend);
+
+        Ok(Self {
             state,
-            round_count: digest_size.round_count(),
-            digest_size,
+            buffer: [0; RATE],
+            buffer_len: 0,
             total_len: 0,
-            input_buffer: Vec::new(),
-        }
+            digest_size,
+            backend,
+        })
     }
 
-    /// 优化填充函数，处理最后分块：添加 0x80 后补零至块边界，再附加128位长度信息
-    fn pad(&self, data: &[u8]) -> Vec<u8> {
-        let block_size = 8;
-        let mut padded = data.to_vec();
-        padded.push(0x80);
-        // 补全到 block_size 整倍数（留出 16 字节长度信息空间）
-        while (padded.len() + 16) % block_size != 0 {
-            padded.push(0);
-        }
-        let total_bits = self.total_len.wrapping_mul(8);
-        padded.extend_from_slice(&total_bits.to_be_bytes());
-        padded
+    /// One-shot hashing convenience method.
+    pub fn hash(digest_size: DigestSize, data: &[u8]) -> Vec<u8> {
+        let mut hasher = Self::new(digest_size);
+        hasher.update(data);
+        hasher.finalize()
     }
 
-    /// 最终混合：将总长度信息引入状态，并进行额外轮次置换（所有循环均采用固定步长以实现恒定时间操作）
-    fn final_mix(&mut self, extra_data: &[u8]) {
-        // 在状态中混入总长度（注意转换为 u64 后执行恒定时间 XOR）
-        self.state[0] ^= self.total_len.wrapping_mul(8) as u64;
-        self.state[0] ^= 0x80;
-        let padded = self.pad(extra_data);
-        for round in self.round_count..(self.round_count + 4) {
-            self.state = permute_core(
-                &self.state,
-                &padded,
-                round,
-                self.digest_size.state_size(),
-                self.digest_size,
-            );
+    pub const fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    pub const fn digest_size(&self) -> DigestSize {
+        self.digest_size
+    }
+
+    fn absorb_block(&mut self, block: &[u8; RATE]) {
+        for word in 0..(RATE / 4) {
+            let rail = word / 8;
+            let lane = word % 8;
+            self.state[rail][lane] ^= read_u32_le(&block[word * 4..word * 4 + 4]);
         }
+        self.state[3][7] ^= DOMAIN_ABSORB;
+        permute(&mut self.state, self.backend);
+    }
+
+    fn finalized_state(&self) -> State {
+        let mut state = self.state;
+        let mut block = self.buffer;
+
+        // Sponge-compatible 10*1 padding. The explicit 128-bit byte length and
+        // output-size domain make the encoding unambiguous across all APIs.
+        block[self.buffer_len] ^= 0x01;
+        block[RATE - 1] ^= 0x80;
+        for word in 0..(RATE / 4) {
+            let rail = word / 8;
+            let lane = word % 8;
+            state[rail][lane] ^= read_u32_le(&block[word * 4..word * 4 + 4]);
+        }
+
+        let length_words = [
+            self.total_len as u32,
+            (self.total_len >> 32) as u32,
+            (self.total_len >> 64) as u32,
+            (self.total_len >> 96) as u32,
+        ];
+        for (lane, word) in length_words.into_iter().enumerate() {
+            state[2][lane] ^= word;
+        }
+        state[3][5] ^= DOMAIN_FINAL;
+        state[3][6] ^= self.digest_size.domain();
+        state[3][7] ^= DEFAULT_ROUNDS as u32;
+        permute(&mut state, self.backend);
+        state
+    }
+
+    fn extract(&self) -> Vec<u8> {
+        let state = self.finalized_state();
+        let mut result = vec![0u8; self.digest_size.digest_length()];
+        for (word_index, output) in result.chunks_exact_mut(4).enumerate() {
+            let rail = word_index / 8;
+            let lane = word_index % 8;
+            write_u32_le(state[rail][lane], output);
+        }
+        result
     }
 }
 
-/// 定义哈希接口
+/// Minimal digest interface retained from BlueHash v1.
 pub trait Digest {
     fn update(&mut self, data: &[u8]);
     fn finalize(&mut self) -> Vec<u8>;
@@ -249,143 +224,180 @@ pub trait Digest {
 }
 
 impl Digest for BlueHashCore {
-    fn update(&mut self, data: &[u8]) {
+    fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u128);
-        self.input_buffer.extend_from_slice(data);
-        let state_size = self.digest_size.state_size();
-        for (i, chunk) in data.chunks(8).enumerate() {
-            let block = chunk
-                .iter()
-                .fold(0u64, |acc, &byte| (acc << 8) | byte as u64);
-            let idx = i % state_size;
-            // 使用固定步长旋转以实现恒定时间操作
-            self.state[idx] ^= block.rotate_left(((i as u32).wrapping_mul(7)) % 64);
+
+        if self.buffer_len != 0 {
+            let take = (RATE - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == RATE {
+                let block = self.buffer;
+                self.absorb_block(&block);
+                self.buffer = [0; RATE];
+                self.buffer_len = 0;
+            } else {
+                return;
+            }
         }
-        for round in 0..self.round_count {
-            self.state = permute_core(
-                &self.state,
-                data,
-                round,
-                self.digest_size.state_size(),
-                self.digest_size,
-            );
+
+        while data.len() >= RATE {
+            let mut block = [0u8; RATE];
+            block.copy_from_slice(&data[..RATE]);
+            self.absorb_block(&block);
+            data = &data[RATE..];
         }
+
+        self.buffer[..data.len()].copy_from_slice(data);
+        self.buffer_len = data.len();
     }
 
     fn finalize(&mut self) -> Vec<u8> {
-        self.final_mix(&[]);
-        let digest_length = self.digest_size.digest_length();
-        let state_size = self.digest_size.state_size();
-        let mut result = vec![0u8; digest_length];
-        for (i, chunk) in result.chunks_mut(8).enumerate() {
-            let idx = i % state_size;
-            let bytes = self.state[idx].to_be_bytes();
-            // 采用恒定时间复制（无早期返回）
-            for (j, b) in bytes.iter().enumerate().take(chunk.len()) {
-                chunk[j] = *b;
-            }
-        }
-        result
+        // Finalization works on a copy so repeated calls are deterministic and
+        // callers can continue hashing from the pre-finalized state.
+        self.extract()
     }
 
     fn reset(&mut self) {
-        // 重新使用固定 IV 初始化状态，采用恒定时间清零输入缓冲区
-        self.state = BlueHashCore::fixed_iv(self.digest_size);
-        self.total_len = 0;
-        for b in self.input_buffer.iter_mut() {
-            *b = 0;
-        }
-        self.input_buffer.clear();
+        *self = Self::with_backend(self.digest_size, self.backend)
+            .expect("an already selected backend remains available");
     }
 }
 
 impl fmt::Display for BlueHashCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BlueHash(DigestSize: {:?})", self.digest_size)
+        write!(f, "BlueHash-v2({:?}, {})", self.digest_size, self.backend)
     }
 }
 
-/// 常量时间比较函数，防止侧信道泄露（所有比较采用固定循环时间）
+/// Compares equal-length byte strings without data-dependent early exit.
+///
+/// Length is public: unequal lengths return immediately.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff: u8 = 0;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    a.iter().zip(b).fold(0u8, |difference, (&left, &right)| {
+        difference | (left ^ right)
+    }) == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{generate_constants, SBOX};
-    use crate::noise::generate_lwe_noise;
 
-    #[test]
-    fn test_bluehash128() {
-        let mut hasher = BlueHashCore::new(DigestSize::Bit128);
-        hasher.update("测试消息123".as_bytes());
-        let result = hasher.finalize();
-        // 此处不使用硬编码测试向量，而是检测输出长度
-        assert_eq!(result.len(), 16);
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn digest_with_chunks(data: &[u8], chunks: &[usize]) -> Vec<u8> {
+        let mut hasher = BlueHashCore::with_backend(DigestSize::Bit256, Backend::Scalar).unwrap();
+        let mut offset = 0;
+        for &size in chunks {
+            let end = (offset + size).min(data.len());
+            hasher.update(&data[offset..end]);
+            offset = end;
+        }
+        hasher.update(&data[offset..]);
+        hasher.finalize()
     }
 
     #[test]
-    fn test_bluehash256() {
+    fn streaming_is_chunk_independent_at_boundaries() {
+        let data: Vec<u8> = (0..257).map(|value| value as u8).collect();
+        let expected = digest_with_chunks(&data, &[data.len()]);
+        for chunks in [
+            vec![1; data.len()],
+            vec![63, 1, 64, 65],
+            vec![0, 7, 57, 128],
+        ] {
+            assert_eq!(expected, digest_with_chunks(&data, &chunks));
+        }
+    }
+
+    #[test]
+    fn finalize_is_repeatable_and_non_destructive() {
         let mut hasher = BlueHashCore::new(DigestSize::Bit256);
-        hasher.update("测试消息123".as_bytes());
-        let result = hasher.finalize();
-        assert_eq!(result.len(), 32);
+        hasher.update(b"prefix");
+        let first = hasher.finalize();
+        assert_eq!(first, hasher.finalize());
+        hasher.update(b"suffix");
+        assert_eq!(
+            hasher.finalize(),
+            BlueHashCore::hash(DigestSize::Bit256, b"prefixsuffix")
+        );
     }
 
     #[test]
-    fn test_bluehash512() {
-        let mut hasher = BlueHashCore::new(DigestSize::Bit512);
-        hasher.update("测试消息123".as_bytes());
-        let result = hasher.finalize();
-        assert_eq!(result.len(), 64);
+    fn output_sizes_are_domain_separated() {
+        let short = BlueHashCore::hash(DigestSize::Bit128, b"same message");
+        let medium = BlueHashCore::hash(DigestSize::Bit256, b"same message");
+        let long = BlueHashCore::hash(DigestSize::Bit512, b"same message");
+        assert_ne!(short, medium[..short.len()]);
+        assert_ne!(medium, long[..medium.len()]);
     }
 
     #[test]
-    fn test_reset() {
+    fn all_available_backends_match_scalar() {
+        let data: Vec<u8> = (0..193).map(|value| (value * 37) as u8).collect();
+        let mut scalar = BlueHashCore::with_backend(DigestSize::Bit512, Backend::Scalar).unwrap();
+        scalar.update(&data);
+        let expected = scalar.finalize();
+
+        for backend in [
+            Backend::Sse2,
+            Backend::Sse41,
+            Backend::Avx,
+            Backend::Avx2,
+            Backend::Avx512,
+            Backend::WasmSimd128,
+        ] {
+            if backend.is_available() {
+                let mut hasher = BlueHashCore::with_backend(DigestSize::Bit512, backend).unwrap();
+                hasher.update(&data[..17]);
+                hasher.update(&data[17..]);
+                assert_eq!(expected, hasher.finalize(), "backend {backend}");
+            }
+        }
+    }
+
+    #[test]
+    fn reset_restores_initial_state_and_backend() {
         let mut hasher = BlueHashCore::new(DigestSize::Bit256);
-        hasher.update("任意数据".as_bytes());
+        let backend = hasher.backend();
+        hasher.update(b"discarded");
         hasher.reset();
-        let result = hasher.finalize();
-        let expected = BlueHashCore::new(DigestSize::Bit256).finalize();
-        assert!(constant_time_eq(&result, &expected));
+        assert_eq!(backend, hasher.backend());
+        assert_eq!(
+            hasher.finalize(),
+            BlueHashCore::hash(DigestSize::Bit256, b"")
+        );
     }
 
     #[test]
-    fn test_generate_constants() {
-        let data: Vec<u8> = vec![0x12, 0x34, 0x56, 0x78];
-        let result = generate_constants(5, &data, 32);
-        assert_ne!(result, 0);
+    fn comparison_checks_content() {
+        assert!(constant_time_eq(b"blue", b"blue"));
+        assert!(!constant_time_eq(b"blue", b"blur"));
+        assert!(!constant_time_eq(b"blue", b"bluehash"));
     }
 
     #[test]
-    fn test_integer_noise() {
-        let data: Vec<u8> = vec![0x12, 0x34, 0x56, 0x78];
-        let result = generate_lwe_noise(&data, 5, 0x9E3779B97F4A7C15);
-        assert_ne!(result, 0);
+    fn known_answer_vectors_are_stable() {
+        assert_eq!(
+            hex(&BlueHashCore::hash(DigestSize::Bit128, b"abc")),
+            "f3ca8cc8940cf3bc9bc8d05c987d513c"
+        );
+        assert_eq!(
+            hex(&BlueHashCore::hash(DigestSize::Bit256, b"abc")),
+            "ff06e9df89c4d31cf5f088e055d172ff3fc7eb1e62556ba9a70b59e36ef92cd3"
+        );
+        assert_eq!(
+            hex(&BlueHashCore::hash(DigestSize::Bit512, b"abc")),
+            concat!(
+                "4bdd6dda2a055d1b21cb1346f59f6eba949aaecba81f232c1e4ddb7642636eb8",
+                "1044b0f538982c60f2e324c037769849bbecb65f9014053f69c82ba00e32753b"
+            )
+        );
     }
-}
-
-// 辅助函数：将字节转换为 16 进制字符串
-fn to_hex_string(bytes: &[u8]) -> String {
-    let mut hex = String::new();
-    for byte in bytes {
-        write!(&mut hex, "{:02x}", byte).unwrap();
-    }
-    hex
-}
-
-fn main() {
-    let test_data = "金融级安全测试".as_bytes();
-    let mut hasher = BlueHashCore::new(DigestSize::Bit256);
-    hasher.update(test_data);
-    let result = hasher.finalize();
-    println!("BlueHash256 Result: {}", to_hex_string(&result));
 }
